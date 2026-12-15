@@ -5,7 +5,7 @@ import sys
 import time
 import requests
 
-DATA_URL = "https://mosaic-plaza-aanbodapi.zig365.nl/api/v1/actueel-aanbod?limit=60&locale=en_GB&page=0&sort=%2BreactionData.aangepasteTotaleHuurprijs"
+DATA_URL = "https://mosaic-plaza-aanbodapi.zig365.nl/api/v1/actueel-aanbod?limit=60&locale=en_GB&page={page}&sort=%2BreactionData.aangepasteTotaleHuurprijs"
 PLAZA_PAGE = "https://plaza.newnewnew.space/"
 SEEN_FILE = "seen.json"
 TOPIC = os.environ["NTFY_TOPIC"]
@@ -36,6 +36,19 @@ def notify(title, message):
         time.sleep(5 * (attempt + 1))
     print(f"Could not send notification, will try again next minute: {last_error}", flush=True)
     return False
+
+
+def notify_quiet(message):
+    try:
+        r = requests.post(
+            f"https://ntfy.sh/{TOPIC}",
+            data=message.encode("utf-8"),
+            headers={"Title": "Daily check", "Priority": "low"},
+            timeout=30,
+        )
+        return r.status_code == 200
+    except requests.RequestException:
+        return False
 
 
 def find_listings(data):
@@ -70,12 +83,23 @@ def address(item):
 
 
 def fetch_listings():
-    r = requests.get(DATA_URL, headers={"User-Agent": "Mozilla/5.0 (personal listing alert)"}, timeout=30)
-    r.raise_for_status()
-    listings = find_listings(r.json())
-    if not listings:
+    # Plaza gives at most 60 listings per page, so read every page.
+    all_items = {}
+    for page in range(10):
+        r = requests.get(DATA_URL.format(page=page), headers={"User-Agent": "Mozilla/5.0 (personal listing alert)"}, timeout=30)
+        r.raise_for_status()
+        items = [i for i in find_listings(r.json()) if i.get("id")]
+        added = 0
+        for i in items:
+            k = listing_key(i)
+            if k not in all_items:
+                all_items[k] = i
+                added += 1
+        if len(items) < 60 or added == 0:
+            break
+    if not all_items:
         raise ValueError("No listings found in the data. The site may have changed.")
-    return listings
+    return list(all_items.values())
 
 
 def save_and_push(seen):
@@ -101,6 +125,7 @@ def main():
 
     start = time.time()
     errors = 0
+    heartbeat_sent_on = None
 
     while time.time() - start < RUN_FOR_SECONDS:
         try:
@@ -124,6 +149,13 @@ def main():
             if ok and (new or not os.path.exists(SEEN_FILE)):
                 seen |= {listing_key(i) for i in delft}
                 save_and_push(seen)
+
+            # Once a day (around 9:00 Dutch time) a quiet "still running" message,
+            # so you know the alert hasn't stopped.
+            today = time.strftime("%Y-%m-%d", time.gmtime())
+            if time.gmtime().tm_hour == 8 and heartbeat_sent_on != today:
+                if notify_quiet(f"Plaza alert is running. Plaza has {len(listings)} listings, {len(delft)} in Delft."):
+                    heartbeat_sent_on = today
 
             errors = 0
             print(time.strftime("%H:%M:%S"), f"Total: {len(listings)}, Delft: {len(delft)}, new: {len(new)}", flush=True)
